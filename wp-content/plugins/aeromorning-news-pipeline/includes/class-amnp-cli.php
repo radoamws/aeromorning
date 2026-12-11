@@ -162,7 +162,11 @@ class AMNP_CLI
         $traffic = ($result['summary']['success'] ?? false)
             ? "{$result['summary']['total_requests']} requests, {$result['summary']['mitigated_requests']} mitigated (5 min)"
             : 'Cloudflare: ' . ($result['summary']['message'] ?? 'unavailable');
-        WP_CLI::log("load {$load} · {$traffic}");
+        // Timestamp at the end: grep "^load" and the "$2 = 1-min load" parsing keep working.
+        WP_CLI::log("load {$load} · {$traffic} · " . gmdate('Y-m-d H:i') . ' UTC');
+        foreach ($result['snapshot'] ?? [] as $line) {
+            WP_CLI::log("snapshot {$line}");
+        }
 
         if (!$result['alerts']) {
             WP_CLI::success("OK — rien d'anormal.");

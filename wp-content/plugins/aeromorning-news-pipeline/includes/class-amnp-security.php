@@ -45,7 +45,11 @@ final class AMNP_Security
             AMNP_Logger::warning('security-monitor: Cloudflare threat summary unavailable', $summary);
         }
 
-        $result = ['alerts' => $alerts, 'sent' => false, 'suppressed' => false, 'load' => $load, 'summary' => $summary];
+        // On high load, record what the server is busy with. The cooldown only
+        // throttles emails, so every 5-minute run during an incident logs one.
+        $snapshot = ($load !== null && $load[0] > self::LOAD_THRESHOLD) ? $this->loadSnapshot() : [];
+
+        $result = ['alerts' => $alerts, 'sent' => false, 'suppressed' => false, 'load' => $load, 'summary' => $summary, 'snapshot' => $snapshot];
         if (!$alerts) {
             return $result;
         }
@@ -55,12 +59,51 @@ final class AMNP_Security
             return $result;
         }
 
-        $result['sent'] = $this->sendAlert($alerts, $summary);
+        $result['sent'] = $this->sendAlert($alerts, $summary, $snapshot);
         set_site_transient(self::COOLDOWN_KEY, gmdate('c'), self::ALERT_COOLDOWN_MINUTES * MINUTE_IN_SECONDS);
         return $result;
     }
 
-    private function sendAlert(array $alerts, array $summary): bool
+    /**
+     * What the account is running right now: busiest processes, process count
+     * per command, and active MySQL queries. Each part is skipped silently if
+     * the host does not allow it (shell_exec disabled, no PROCESS privilege).
+     *
+     * @return string[]
+     */
+    private function loadSnapshot(): array
+    {
+        $lines = [];
+
+        if (function_exists('shell_exec')) {
+            $top = (string) @shell_exec('ps -u "$(id -un)" -o pid=,etimes=,pcpu=,pmem=,stat=,args= --sort=-pcpu 2>/dev/null | head -15');
+            if (trim($top) !== '') {
+                $lines[] = 'Top processes (pid, seconds running, %cpu, %mem, state, command):';
+                foreach (explode("\n", rtrim($top)) as $row) {
+                    $lines[] = '  ' . mb_substr(trim($row), 0, 220);
+                }
+            }
+            $count = (string) @shell_exec('ps -u "$(id -un)" -o comm= 2>/dev/null | sort | uniq -c | sort -rn | head -8');
+            if (trim($count) !== '') {
+                $lines[] = 'Process count per command: ' . preg_replace('/\s+/', ' ', trim($count));
+            }
+        }
+
+        global $wpdb;
+        $queries = $wpdb->get_results('SHOW FULL PROCESSLIST', ARRAY_A);
+        if (is_array($queries)) {
+            $active = array_filter($queries, static fn ($q) => ($q['Command'] ?? '') !== 'Sleep' && stripos((string) ($q['Info'] ?? ''), 'PROCESSLIST') === false);
+            usort($active, static fn ($a, $b) => (int) $b['Time'] <=> (int) $a['Time']);
+            $lines[] = sprintf('MySQL: %d connections, %d active', count($queries), count($active));
+            foreach (array_slice($active, 0, 10) as $q) {
+                $lines[] = sprintf('  %ss %s %s', $q['Time'], $q['State'] ?? '', mb_substr(preg_replace('/\s+/', ' ', (string) $q['Info']), 0, 200));
+            }
+        }
+
+        return $lines;
+    }
+
+    private function sendAlert(array $alerts, array $summary, array $snapshot = []): bool
     {
         $to = AMNP_Config::str('NOTIFY_EMAIL');
         if ($to === '') {
@@ -81,6 +124,11 @@ final class AMNP_Security
                 }
                 $lines[] = '';
             }
+        }
+        if ($snapshot) {
+            $lines[] = 'Instantané du serveur :';
+            array_push($lines, ...$snapshot);
+            $lines[] = '';
         }
         $lines[] = 'Vérifier : Cloudflare → Security → Events, et le load average serveur (uptime).';
         $lines[] = 'Prochaine alerte possible dans ' . self::ALERT_COOLDOWN_MINUTES . " min si l'anomalie persiste.";
