@@ -327,6 +327,7 @@ final class AMNP_Processor
             // Categories and tags are computed from the final HTML content.
             $categories = $this->termsForClassification($lang, 'category');
             $categoriesString = (string) $this->openai->classifyCategories($content, $categories, $lang);
+            $categoriesString = $this->addAuthorCategory($categoriesString, $lang, $content . ' ' . $contentBrut);
 
             $tags = $this->termsForClassification($lang, 'post_tag');
             $tagsString = (string) $this->openai->classifyTags($content, $tags, $lang);
@@ -362,6 +363,41 @@ final class AMNP_Processor
             AMNP_Logger::error("Error processing {$lang} news from WordPress payload: " . $e->getMessage());
             return false;
         }
+    }
+
+    /**
+     * Articles by our own columnists also go into their column, on top of the
+     * AI classification (which stays unchanged, News first). Matched on the
+     * article and on the raw email, in case the extraction dropped the byline.
+     * Category looked up by slug in each site: chroniques (FR) / chronicles (EN).
+     */
+    private const AUTHOR_CATEGORIES = [
+        'John Smith' => ['FR' => 'chroniques', 'EN' => 'chronicles'],
+    ];
+
+    private function addAuthorCategory(string $categoriesString, string $lang, string $text): string
+    {
+        $ids = array_values(array_filter(array_map('intval', explode(',', $categoriesString))));
+        $added = false;
+        foreach (self::AUTHOR_CATEGORIES as $author => $slugs) {
+            if (empty($slugs[$lang]) || stripos($text, $author) === false) {
+                continue;
+            }
+            switch_to_blog(AMNP_Config::blogForLang($lang));
+            $term = get_term_by('slug', $slugs[$lang], 'category');
+            restore_current_blog();
+            if (!$term) {
+                AMNP_Logger::warning("Author category '{$slugs[$lang]}' not found on the {$lang} site");
+                continue;
+            }
+            if (!in_array((int) $term->term_id, $ids, true)) {
+                $ids[] = (int) $term->term_id;
+                $added = true;
+                AMNP_Logger::info("Article by {$author}: category '{$slugs[$lang]}' added ({$lang})");
+            }
+        }
+        // Nothing added: hand back the AI result exactly as it was.
+        return $added ? implode(',', $ids) : $categoriesString;
     }
 
     /** All terms of the site matching $lang, in the shape the prompts expect. */
