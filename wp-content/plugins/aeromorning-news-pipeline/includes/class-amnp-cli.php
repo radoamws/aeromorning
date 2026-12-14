@@ -29,17 +29,22 @@ class AMNP_CLI
         amnp_load_pipeline();
         @set_time_limit(0);
 
+        $latest = isset($assoc['latest']) ? max(1, (int) $assoc['latest']) : null;
+        if ($latest && AMNP_Config::bool('IMAP_MARK_READ')) {
+            WP_CLI::warning('--latest with AMNP_IMAP_MARK_READ on: processed emails will be flagged as read.');
+        }
+        $this->processEmails($latest);
+    }
+
+    /** Shared by process-emails and by publish when the back office asked for a rescan. */
+    private function processEmails(?int $latest = null): void
+    {
         if (!AMNP_DB::lock('process')) {
             WP_CLI::warning('Another process-emails run is still in progress; skipping.');
             return;
         }
 
         try {
-            $latest = isset($assoc['latest']) ? max(1, (int) $assoc['latest']) : null;
-            if ($latest && AMNP_Config::bool('IMAP_MARK_READ')) {
-                WP_CLI::warning('--latest with AMNP_IMAP_MARK_READ on: processed emails will be flagged as read.');
-            }
-
             $processor = new AMNP_Processor([WP_CLI::class, 'log']);
 
             $forced = $processor->runForceQueue();
@@ -50,7 +55,7 @@ class AMNP_CLI
             $counts = $processor->run($latest);
             WP_CLI::success("Processed: {$counts['processed']} | skipped: {$counts['skipped']} | failed: {$counts['failed']}");
         } catch (\Throwable $e) {
-            WP_CLI::error($e->getMessage());
+            WP_CLI::warning('process-emails failed: ' . $e->getMessage());
         } finally {
             AMNP_DB::unlock('process');
         }
@@ -71,6 +76,15 @@ class AMNP_CLI
     {
         amnp_load_pipeline();
         @set_time_limit(0);
+
+        // "Relancer" button of the back office: the AI work runs here, in the
+        // 5-minute cron, never in the web request that asked for it.
+        $rescan = get_site_option(AMNP_DB::RESCAN_OPTION);
+        if ($rescan && !isset($assoc['id'])) {
+            delete_site_option(AMNP_DB::RESCAN_OPTION);
+            WP_CLI::log('Rescan requested from the back office (' . ($rescan['by'] ?? '?') . ', ' . ($rescan['at'] ?? '?') . ' UTC): reading the mailbox first.');
+            $this->processEmails();
+        }
 
         if (!AMNP_DB::lock('publish')) {
             WP_CLI::warning('Another publish run is still in progress; skipping.');

@@ -17,6 +17,35 @@ final class AMNP_OpenAI
     /** Why the last callOpenAI() returned null: 'content_filter', 'length' or null. */
     private ?string $lastFailureReason = null;
 
+    /**
+     * Models OpenAI has retired → successor with the same API behaviour
+     * (max_completion_tokens, default temperature, json_object). The prod
+     * wp-config still said gpt-5 when it was retired (2026-12-11) and every
+     * extraction failed; the successor is used until wp-config is updated.
+     */
+    private const RETIRED_MODELS = [
+        'gpt-5'      => 'gpt-5.4',
+        'gpt-5-mini' => 'gpt-5.4-mini',
+        'gpt-5-nano' => 'gpt-5.4-nano',
+    ];
+
+    /** @var array<string, true> retired models already reported in this process */
+    private static array $retiredSeen = [];
+
+    private static function currentModel(string $model): string
+    {
+        $key = strtolower(trim($model));
+        $successor = self::RETIRED_MODELS[$key] ?? null;
+        if ($successor === null) {
+            return $model;
+        }
+        if (!isset(self::$retiredSeen[$key])) {
+            self::$retiredSeen[$key] = true;
+            AMNP_Logger::warning("OpenAI: le modèle {$model} est retiré, utilisation de {$successor}. Mettre à jour AMNP_OPENAI_MODEL dans wp-config.php.");
+        }
+        return $successor;
+    }
+
     private const WP_JSON_KEYS = [
         'titleFR',
         'shorttitleFR',
@@ -792,6 +821,7 @@ EXEMPLE VALIDE :
         if (isset($options['model']) && is_string($options['model']) && $options['model'] !== '') {
             $model = $options['model'];
         }
+        $model = self::currentModel($model);
 
         // gpt-5 is replaced by the faster fallback model for the small calls
         // (relevance, image, categories, tags), never for the main extraction.

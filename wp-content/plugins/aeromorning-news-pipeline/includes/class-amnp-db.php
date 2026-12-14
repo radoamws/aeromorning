@@ -10,6 +10,8 @@ if (!defined('ABSPATH')) {
 
 final class AMNP_DB
 {
+    /** Site option set by the back-office "Relancer" button, consumed by `wp aeromorning-news publish`. */
+    public const RESCAN_OPTION = 'amnp_rescan_requested';
     public const STATUS_PENDING = 0;
     public const STATUS_SYNCING = 1;
     public const STATUS_SYNCED  = 2;

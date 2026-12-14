@@ -23,7 +23,7 @@ final class AMNP_Admin
     public static function init(): void
     {
         add_action('admin_menu', [self::class, 'menu']);
-        foreach (['publish', 'bulk', 'linkedin', 'force'] as $action) {
+        foreach (['publish', 'bulk', 'linkedin', 'force', 'rescan'] as $action) {
             add_action("admin_post_amnp_{$action}", [self::class, "handle_{$action}"]);
         }
     }
@@ -130,6 +130,8 @@ final class AMNP_Admin
             }
             return $n;
         };
+        self::renderRescanBox();
+
         printf(
             '<p class="amnp-stats">Total <strong>%d</strong> · En attente <strong>%d</strong> (FR %d / EN %d) · En cours <strong>%d</strong> · Publiées <strong>%d</strong> (FR %d / EN %d)</p>',
             $count(null, null), $count(null, 0), $count('FR', 0), $count('EN', 0), $count(null, 1), $count(null, 2), $count('FR', 2), $count('EN', 2)
@@ -214,6 +216,44 @@ final class AMNP_Admin
         }
 
         echo "<script>function amnpConfirmBulk(f){var a=f.bulk_action.value;if(!a){return false;}if(a==='status_0'){return confirm('Repasser une news déjà publiée « En attente » la fera republier (nouvel article en double). Continuer ?');}return true;}</script>";
+    }
+
+    /** "Relancer" button + state of the request + outcome of the last mailbox run. */
+    private static function renderRescanBox(): void
+    {
+        global $wpdb;
+        echo '<div class="amnp-rescan">';
+
+        $pending = get_site_option(AMNP_DB::RESCAN_OPTION);
+        if ($pending) {
+            printf(
+                '<p><span class="dashicons dashicons-clock"></span> Relance demandée le %s UTC par %s : la lecture des e-mails puis la publication démarrent au prochain passage du cron (≤ 5 min). Le traitement IA prend ensuite 1 à 3 min par e-mail.</p>',
+                esc_html((string) ($pending['at'] ?? '')), esc_html((string) ($pending['by'] ?? ''))
+            );
+        } else {
+            printf(
+                '<form method="post" action="%s">%s<input type="hidden" name="action" value="amnp_rescan"><button class="button button-primary" onclick="return confirm(\'Relire la boîte mail (e-mails non lus, dont ceux en échec) puis publier les news générées ?\')"><span class="dashicons dashicons-update" style="vertical-align:text-bottom"></span> Relancer la lecture des e-mails et la publication</button> <span class="description">Exécuté par le cron dans les 5 min, pas dans cette page.</span></form>',
+                esc_url(admin_url('admin-post.php')), wp_nonce_field('amnp_rescan', '_wpnonce', true, false)
+            );
+        }
+
+        $last = $wpdb->get_row($wpdb->prepare('SELECT status, message, started_at, finished_at, details FROM ' . AMNP_DB::logs() . ' WHERE process_type = %s ORDER BY id DESC LIMIT 1', 'emails_process'), ARRAY_A);
+        if ($last) {
+            $details = json_decode((string) $last['details'], true);
+            $failed = is_array($details) ? ($details['failed_items'] ?? []) : [];
+            printf(
+                '<p class="description">Dernière lecture des e-mails : %s UTC — <span class="amnp-run amnp-run-%s">%s</span> %s</p>',
+                esc_html($last['started_at']), esc_attr($last['status']), esc_html($last['status']), esc_html((string) $last['message'])
+            );
+            if (is_array($failed) && $failed) {
+                echo '<ul class="amnp-failed">';
+                foreach (array_slice($failed, 0, 10) as $item) {
+                    printf('<li><strong>%s</strong> — %s</li>', esc_html((string) ($item['subject'] ?? '?')), esc_html((string) ($item['error'] ?? '')));
+                }
+                echo '</ul>';
+            }
+        }
+        echo '</div>';
     }
 
     /** Same SEO limits as the Nuxt preview: title ≤ 62, meta 107–142, keyphrase 2–5 words. */
@@ -444,6 +484,14 @@ final class AMNP_Admin
         self::redirect('E-mail mis en file : il sera extrait au prochain passage du cron (≤ 30 min), puis publié.', 'success', ['tab' => 'ignored']);
     }
 
+    public static function handle_rescan(): void
+    {
+        self::guard('amnp_rescan');
+        $user = wp_get_current_user();
+        update_site_option(AMNP_DB::RESCAN_OPTION, ['at' => AMNP_DB::now(), 'by' => $user->user_login]);
+        self::redirect('Relance enregistrée : la lecture des e-mails puis la publication démarrent au prochain passage du cron (≤ 5 min).');
+    }
+
     private static function publish(array $ids): void
     {
         amnp_load_pipeline();
@@ -533,6 +581,8 @@ final class AMNP_Admin
             .amnp-content{max-width:820px;background:#fff;border:1px solid #ddd;padding:16px 20px}
             .amnp-run-failed{color:#b32d2e;font-weight:600}.amnp-run-partial{color:#996800;font-weight:600}
             details pre{max-width:640px;white-space:pre-wrap}
+            .amnp-rescan{background:#fff;border:1px solid #c3c4c7;border-left:4px solid #2271b1;padding:8px 12px;margin:12px 0}
+            .amnp-rescan p{margin:6px 0}.amnp-failed{margin:4px 0 6px 18px;list-style:disc;color:#842029}
         </style>';
     }
 }

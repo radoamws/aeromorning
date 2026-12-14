@@ -820,3 +820,23 @@ La news « Japan Airlines Selects Embraer E190-E2 » n'existe ni dans `wp_amnp_n
 - **Écarté :** règles Cloudflare (les appels « MailPoet Cron » du serveur passent par l'exception MailPoet) ; clé du service d'envoi (valide pour `/` et `/en`, 2 742 / 5 000 e-mails ce mois-ci) ; expéditeur et domaine (autorisés, DKIM valide) ; contenu (rendu local de la n°3 avec les 30 derniers articles EN de prod : 3,8 s, sans erreur) ; `.htaccess` (`SetEnv noabort 1` conservé le 20/10).
 - **Correctif :** `mu-plugins/mailpoet-en-repair.php` (temporaire). Sur l'admin EN, pour les administrateurs, il affiche un bandeau de diagnostic (version, `db_version`, colonnes manquantes, état des 16 migrations de la mise à jour) et un bouton « Réparer la base MailPoet EN » (nonce). Ce bouton supprime les lignes des 10 migrations de structure dans `wp_2_mailpoet_migrations`, puis lance `Migrator::run()` dans le contexte EN. Ces 10 migrations vérifient l'existence des colonnes et index avant d'agir, donc les relancer est sans risque. Les migrations de données ne sont pas relancées. Testé en local : colonnes EN supprimées pour reproduire, réparation en 6,8 s, plus aucune colonne manquante, 16 migrations terminées.
 - **Après la réparation :** la tâche en cours (5302, newsletter 184) repart au passage suivant du démon. L'envoi « Held » du 27/11 est à annuler (« Don't send ») : il contient les mêmes articles. Remettre le journal MailPoet sur son niveau habituel. Retirer `mailpoet-en-repair.php` une fois l'envoi EN revenu à la normale.
+
+## 2026-12-14 — News non publiées : modèle OpenAI `gpt-5` retiré + bouton « Relancer »
+
+**Symptôme :** `process-emails` en échec sur chaque e-mail, avec « OpenAI did not return a valid WordPress JSON payload ».
+
+**Cause :**
+- OpenAI a retiré `gpt-5` : l'API répond `model_not_found … has been deprecated`.
+- Le wp-config de prod contient toujours `AMNP_OPENAI_MODEL = gpt-5`, donc les 3 tentatives échouent.
+- Le modèle de secours `gpt-4o-mini` est plafonné à 4 096 tokens de sortie (`AMNP_OPENAI_MAX_TOKENS`), ce qui coupe un article FR + EN complet.
+
+**Correctif (plugin `aeromorning-news-pipeline`) :**
+- Les modèles retirés sont remplacés automatiquement : `gpt-5` → `gpt-5.4`, `gpt-5-mini` → `gpt-5.4-mini`, `gpt-5-nano` → `gpt-5.4-nano`.
+- Un avertissement est écrit dans le journal à chaque passage tant que le wp-config n'est pas mis à jour.
+- Testé : extraction complète en 16–19 s.
+- À faire (manuel, conseillé) : passer `AMNP_OPENAI_MODEL` à `gpt-5.4` dans le `wp-config.php` de prod.
+
+**Nouveau bouton :** « Relancer la lecture des e-mails et la publication » dans AeroMorning News → onglet News.
+- Le clic enregistre seulement une demande (option réseau `amnp_rescan_requested`).
+- La tâche `wp aeromorning-news publish` (toutes les 5 min) relit la boîte mail (e-mails non lus, y compris ceux en échec) puis publie. Le traitement IA ne tourne jamais dans une requête web.
+- L'onglet affiche aussi la dernière lecture des e-mails et les e-mails en échec.
