@@ -378,9 +378,26 @@ final class AMNP_Processor
     private function addAuthorCategory(string $categoriesString, string $lang, string $text): string
     {
         $ids = array_values(array_filter(array_map('intval', explode(',', $categoriesString))));
-        $added = false;
+        $extra = array_values(array_diff(self::authorCategoryIds($lang, $text), $ids));
+        // Nothing added: hand back the AI result exactly as it was.
+        return $extra ? implode(',', array_merge($ids, $extra)) : $categoriesString;
+    }
+
+    /**
+     * Column category ids (on the $lang site) for the authors named in $text.
+     * Tolerant of non-breaking spaces, &nbsp; and line breaks between the names.
+     *
+     * @return int[]
+     */
+    public static function authorCategoryIds(string $lang, string $text): array
+    {
+        $plain = html_entity_decode(wp_strip_all_tags($text, false), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $plain = preg_replace('/[\s\x{00A0}\x{202F}]+/u', ' ', $plain) ?? $plain;
+
+        $ids = [];
         foreach (self::AUTHOR_CATEGORIES as $author => $slugs) {
-            if (empty($slugs[$lang]) || stripos($text, $author) === false) {
+            $pattern = '/\b' . implode('\s+', array_map(static fn ($w) => preg_quote($w, '/'), explode(' ', $author))) . '\b/iu';
+            if (empty($slugs[$lang]) || preg_match($pattern, $plain) !== 1) {
                 continue;
             }
             switch_to_blog(AMNP_Config::blogForLang($lang));
@@ -390,14 +407,61 @@ final class AMNP_Processor
                 AMNP_Logger::warning("Author category '{$slugs[$lang]}' not found on the {$lang} site");
                 continue;
             }
-            if (!in_array((int) $term->term_id, $ids, true)) {
-                $ids[] = (int) $term->term_id;
-                $added = true;
-                AMNP_Logger::info("Article by {$author}: category '{$slugs[$lang]}' added ({$lang})");
-            }
+            $ids[] = (int) $term->term_id;
         }
-        // Nothing added: hand back the AI result exactly as it was.
-        return $added ? implode(',', $ids) : $categoriesString;
+        return array_values(array_unique($ids));
+    }
+
+    /**
+     * Add the column category to news already published (processed before the
+     * rule existed). Appends only: existing categories are kept. Purges the
+     * article and its new category page on Cloudflare.
+     *
+     * @return array{updated: array<int, string>, checked: int}
+     */
+    public static function backfillAuthorCategories(string $sinceUtc, bool $dryRun = false, ?callable $say = null): array
+    {
+        global $wpdb;
+        $say = $say ?? static function (string $message): void {};
+        $rows = $wpdb->get_results($wpdb->prepare(
+            'SELECT id, lang, title, content, content_brut, categories, wp_post_id FROM ' . AMNP_DB::news() . ' WHERE wp_post_id > 0 AND created_at >= %s ORDER BY id',
+            $sinceUtc
+        ), ARRAY_A);
+
+        $updated = [];
+        $urls = [];
+        foreach ($rows as $row) {
+            $lang = (string) $row['lang'];
+            $add = self::authorCategoryIds($lang, $row['content'] . ' ' . $row['content_brut']);
+            if (!$add) {
+                continue;
+            }
+            switch_to_blog(AMNP_Config::blogForLang($lang));
+            $postId = (int) $row['wp_post_id'];
+            $current = array_map('intval', wp_get_post_categories($postId));
+            $missing = array_values(array_diff($add, $current));
+            if ($missing) {
+                $say(($dryRun ? '[dry-run] ' : '') . "#{$row['id']} [{$lang}] post {$postId}: + category " . implode(',', $missing) . " — {$row['title']}");
+                if (!$dryRun) {
+                    wp_set_post_categories($postId, array_merge($current, $missing));
+                    clean_post_cache($postId);
+                    do_action('litespeed_purge_post', $postId);
+                    $stored = array_values(array_filter(array_map('intval', explode(',', (string) $row['categories']))));
+                    AMNP_DB::updateNews((int) $row['id'], ['categories' => implode(',', array_unique(array_merge($stored, $missing)))]);
+                    $urls[] = (string) get_permalink($postId);
+                    foreach ($missing as $termId) {
+                        $urls[] = (string) get_category_link($termId);
+                    }
+                }
+                $updated[(int) $row['id']] = (string) $row['title'];
+            }
+            restore_current_blog();
+        }
+
+        if ($urls && AMNP_Config::bool('CLOUDFLARE_PURGE')) {
+            $say('Cloudflare: ' . wp_json_encode((new AMNP_Cloudflare())->purgeUrls(array_values(array_unique(array_filter($urls))))));
+        }
+        return ['updated' => $updated, 'checked' => count($rows)];
     }
 
     /** All terms of the site matching $lang, in the shape the prompts expect. */

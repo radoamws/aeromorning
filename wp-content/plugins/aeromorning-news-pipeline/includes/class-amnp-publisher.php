@@ -101,6 +101,9 @@ final class AMNP_Publisher
 
                     $results['success'][] = ['id' => $id, 'lang' => $news['lang'], 'title' => $news['title'], 'wp_post_id' => $result['wp_post_id']];
                     $publishedUrls[] = $result['wp_link'];
+                    // Category pages list the article too (e.g. Chroniques): without
+                    // this they kept a cached copy without it for up to 7 days.
+                    array_push($publishedUrls, ...$this->categoryUrls($news));
                     $this->say("  ✓ " . ($status === 'publish' ? 'Publié' : 'Brouillon créé') . " — WP post ID: {$result['wp_post_id']} — {$result['wp_link']}");
                 } else {
                     AMNP_DB::updateNews($id, ['status' => AMNP_DB::STATUS_PENDING]);
@@ -358,6 +361,21 @@ final class AMNP_Publisher
                 @unlink($path);
             }
         }
+    }
+
+    /** @return string[] archive URL (page 1) of each category of the news, on its own site. */
+    private function categoryUrls(array $news): array
+    {
+        $urls = [];
+        switch_to_blog(AMNP_Config::blogForLang((string) $news['lang']));
+        foreach ($this->idList($news['categories'] ?? '') as $termId) {
+            $link = get_category_link($termId);
+            if (is_string($link) && $link !== '') {
+                $urls[] = $link;
+            }
+        }
+        restore_current_blog();
+        return $urls;
     }
 
     private function idList(?string $csv): array

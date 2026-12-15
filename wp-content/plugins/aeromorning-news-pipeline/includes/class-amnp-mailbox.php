@@ -317,9 +317,14 @@ final class AMNP_Mailbox
             'd4' => 'Ô', 'd9' => 'Ù',
             'b9' => "\u{2019}",
         ];
+        // Lowercase letter before, no capital or digit after: upper-case codes
+        // such as the GE9X engine stay intact ("GE9X" had become "GéX").
         $value = preg_replace_callback(
-            '/(?<=\p{L})([0-9a-fA-F]{2})(?=(?:\p{L}|\p{Z}|\p{P}|$))/u',
+            '/(?<=\p{Ll})([0-9a-fA-F]{2})(?=(?:\p{Ll}|\p{Z}|\p{P}|$))/u',
             static function (array $m) use ($map): string {
+                if (preg_match('/\d/', $m[1]) !== 1) {
+                    return $m[1];
+                }
                 return $map[strtolower($m[1])] ?? $m[1];
             },
             $value

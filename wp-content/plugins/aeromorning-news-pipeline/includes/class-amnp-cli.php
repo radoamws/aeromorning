@@ -77,6 +77,14 @@ class AMNP_CLI
         amnp_load_pipeline();
         @set_time_limit(0);
 
+        // One-off (requested 2026-12-15): John Smith's articles of 14 Dec were
+        // published before the Chroniques rule existed. Runs once, then never.
+        if (!get_site_option('amnp_backfill_chroniques_20261214')) {
+            update_site_option('amnp_backfill_chroniques_20261214', gmdate('c'));
+            $done = AMNP_Processor::backfillAuthorCategories('2026-12-14 00:00:00', false, [WP_CLI::class, 'log']);
+            WP_CLI::log('Chroniques backfill: ' . count($done['updated']) . ' article(s) updated out of ' . $done['checked'] . ' checked.');
+        }
+
         // "Relancer" button of the back office: the AI work runs here, in the
         // 5-minute cron, never in the web request that asked for it.
         $rescan = get_site_option(AMNP_DB::RESCAN_OPTION);
@@ -99,6 +107,28 @@ class AMNP_CLI
         } finally {
             AMNP_DB::unlock('publish');
         }
+    }
+
+    /**
+     * Add the columnist category (Chroniques / Chronicles) to articles already
+     * published by a columnist. Appends only; existing categories are kept.
+     *
+     * ## OPTIONS
+     *
+     * [--since=<date>]
+     * : News created since this UTC date (YYYY-MM-DD). Default: 7 days ago.
+     *
+     * [--dry-run]
+     * : List what would change, change nothing.
+     *
+     * @subcommand author-categories
+     */
+    public function author_categories($args, $assoc): void
+    {
+        amnp_load_pipeline();
+        $since = isset($assoc['since']) ? gmdate('Y-m-d 00:00:00', strtotime($assoc['since'])) : gmdate('Y-m-d 00:00:00', time() - 7 * DAY_IN_SECONDS);
+        $done = AMNP_Processor::backfillAuthorCategories($since, isset($assoc['dry-run']), [WP_CLI::class, 'log']);
+        WP_CLI::success(count($done['updated']) . " article(s) " . (isset($assoc['dry-run']) ? 'to update' : 'updated') . " out of {$done['checked']} published since {$since} UTC.");
     }
 
     /**
