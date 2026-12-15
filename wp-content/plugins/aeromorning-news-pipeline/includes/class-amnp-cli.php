@@ -85,6 +85,13 @@ class AMNP_CLI
             WP_CLI::log('Chroniques backfill: ' . count($done['updated']) . ' article(s) updated out of ' . $done['checked'] . ' checked.');
         }
 
+        // One-off (requested 2026-12-15): the Boeing 777X article was published
+        // with "GéX" instead of "GE9X" (mailbox encoding repair bug, fixed).
+        if (!get_site_option('amnp_fix_ge9x_20261215')) {
+            update_site_option('amnp_fix_ge9x_20261215', gmdate('c'));
+            $this->fixWord(['FR' => 41552, 'EN' => 39277], 'GéX', 'GE9X');
+        }
+
         // "Relancer" button of the back office: the AI work runs here, in the
         // 5-minute cron, never in the web request that asked for it.
         $rescan = get_site_option(AMNP_DB::RESCAN_OPTION);
@@ -106,6 +113,88 @@ class AMNP_CLI
             WP_CLI::error($e->getMessage());
         } finally {
             AMNP_DB::unlock('publish');
+        }
+    }
+
+    /**
+     * Replace a corrupted word in published posts: title, content, excerpt,
+     * slug (WordPress keeps the old URL as a 301 via _wp_old_slug), Yoast
+     * meta, featured image title/alt, and the pipeline's own news record.
+     * A post is touched only if its title really contains $bad.
+     *
+     * @param array<string, int> $postsByLang
+     */
+    private function fixWord(array $postsByLang, string $bad, string $good): void
+    {
+        global $wpdb;
+        $urls = [];
+        foreach ($postsByLang as $lang => $postId) {
+            switch_to_blog(AMNP_Config::blogForLang($lang));
+            $post = get_post($postId);
+            if (!$post || !str_contains($post->post_title, $bad)) {
+                WP_CLI::log("fix {$bad}: post {$postId} ({$lang}) skipped, title does not contain it.");
+                restore_current_blog();
+                continue;
+            }
+            $urls[] = (string) get_permalink($postId);
+            $badSlug = sanitize_title($bad);
+            $goodSlug = sanitize_title($good);
+            $slug = preg_replace('/(^|-)' . preg_quote($badSlug, '/') . '(-|$)/', '$1' . $goodSlug . '$2', $post->post_name) ?? $post->post_name;
+
+            // Same user (and kses rules) as the publisher; wp_update_post expects slashed data.
+            $author = get_user_by('login', AMNP_Config::str('AUTHOR_LOGIN'));
+            if ($author) {
+                wp_set_current_user($author->ID);
+            }
+            $result = wp_update_post(wp_slash([
+                'ID'           => $postId,
+                'post_title'   => str_replace($bad, $good, $post->post_title),
+                'post_content' => str_replace($bad, $good, $post->post_content),
+                'post_excerpt' => str_replace($bad, $good, $post->post_excerpt),
+                'post_name'    => $slug,
+            ]), true);
+            if (is_wp_error($result)) {
+                WP_CLI::warning("fix {$bad}: post {$postId} ({$lang}) failed: " . $result->get_error_message());
+                restore_current_blog();
+                continue;
+            }
+
+            foreach (get_post_meta($postId) as $key => $values) {
+                if (str_starts_with($key, '_yoast_wpseo_') && isset($values[0]) && str_contains($values[0], $bad)) {
+                    update_post_meta($postId, $key, str_replace($bad, $good, $values[0]));
+                }
+            }
+            $thumb = (int) get_post_thumbnail_id($postId);
+            if ($thumb) {
+                $attachment = get_post($thumb);
+                if ($attachment && str_contains($attachment->post_title, $bad)) {
+                    wp_update_post(wp_slash(['ID' => $thumb, 'post_title' => str_replace($bad, $good, $attachment->post_title)]));
+                }
+                $alt = (string) get_post_meta($thumb, '_wp_attachment_image_alt', true);
+                if (str_contains($alt, $bad)) {
+                    update_post_meta($thumb, '_wp_attachment_image_alt', str_replace($bad, $good, $alt));
+                }
+            }
+            clean_post_cache($postId);
+            do_action('litespeed_purge_post', $postId);
+            $newUrl = (string) get_permalink($postId);
+            $urls[] = $newUrl;
+            foreach (wp_get_post_categories($postId) as $termId) {
+                $urls[] = (string) get_category_link($termId);
+            }
+            restore_current_blog();
+
+            $wpdb->query($wpdb->prepare(
+                'UPDATE ' . AMNP_DB::news() . ' SET title = REPLACE(title, %s, %s), seotitle = REPLACE(seotitle, %s, %s), content = REPLACE(content, %s, %s), metadescription = REPLACE(metadescription, %s, %s), focuskeyphrase = REPLACE(focuskeyphrase, %s, %s), wp_link = %s WHERE wp_post_id = %d AND lang = %s',
+                $bad, $good, $bad, $good, $bad, $good, $bad, $good, $bad, $good, $newUrl, $postId, $lang
+            ));
+            WP_CLI::log("fix {$bad}: post {$postId} ({$lang}) fixed → {$newUrl}");
+        }
+
+        if ($urls && AMNP_Config::bool('CLOUDFLARE_PURGE')) {
+            $urls[] = get_home_url(AMNP_Config::int('FR_BLOG_ID'), '/');
+            $urls[] = get_home_url(AMNP_Config::int('EN_BLOG_ID'), '/');
+            WP_CLI::log('Cloudflare: ' . wp_json_encode((new AMNP_Cloudflare())->purgeUrls(array_values(array_unique(array_filter($urls))))));
         }
     }
 
