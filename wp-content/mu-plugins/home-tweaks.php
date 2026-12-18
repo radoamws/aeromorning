@@ -26,10 +26,10 @@ add_action('wp_head', function () {
 
 /**
  * Homepage lead article = the latest column (John Smith's "Chroniques" on FR,
- * "Chronicles" on EN), instead of a hand-picked sticky post. Only the main
- * query of page 1 of the homepage sees this sticky list; WordPress then puts
- * the column first and drops it from its normal position (no duplicate).
- * Widgets, ticker, categories and the admin keep the real sticky list.
+ * "Chronicles" on EN), shown large at the top of page 1. The column ALSO stays
+ * at its normal place, by date, in the list below: readers who missed a day
+ * scan the homepage for everything published that day (request of 2026-12-18).
+ * Sticky posts are ignored on the homepage main query only.
  */
 const AEROMORNING_LEAD_CATEGORY = [1 => 'chroniques', 2 => 'chronicles'];
 
@@ -58,18 +58,19 @@ add_action('pre_get_posts', function (WP_Query $query) {
     if (is_admin() || !$query->is_main_query() || !$query->is_home() || $query->get('paged') > 1) {
         return;
     }
+    $query->set('ignore_sticky_posts', true);
     $lead = aeromorning_latest_column_id();
     if (!$lead) {
-        return; // no column found: regular homepage, real sticky list
+        return; // no column found: regular homepage
     }
-    $override = static fn () => [$lead];
-    add_filter('option_sticky_posts', $override);
-    // Back to the real list as soon as the main query has its posts.
-    add_filter('the_posts', static function ($posts, $q) use ($query, $override) {
-        if ($q === $query) {
-            remove_filter('option_sticky_posts', $override);
+    // Prepend a copy: the theme renders post 1 as the large lead article, and the
+    // column keeps its own place in the date-ordered grid. Page 2 is unchanged.
+    add_filter('the_posts', static function ($posts, $q) use ($query, $lead) {
+        if ($q !== $query) {
+            return $posts;
         }
-        return $posts;
+        $post = get_post($lead);
+        return $post ? array_merge([$post], $posts) : $posts;
     }, 10, 2);
 });
 
@@ -93,4 +94,19 @@ add_action('init', function () {
         // Cached homepages still show the old lead article.
         do_action('litespeed_purge_url', get_home_url($blogId, '/'));
     }
+});
+
+/**
+ * One-off (2026-12-18): purge each site's cached homepage once, so the new
+ * layout shows without waiting for the next news to be published. Runs on
+ * the first normal page request of each site; never in WP-CLI or REST,
+ * where LiteSpeed's purge headers are not applied.
+ */
+add_action('wp', function () {
+    if ((defined('WP_CLI') && WP_CLI) || (defined('REST_REQUEST') && REST_REQUEST) || is_admin()
+        || get_option('aeromorning_home_purge_20261218')) {
+        return;
+    }
+    update_option('aeromorning_home_purge_20261218', gmdate('c'), false);
+    do_action('litespeed_purge_url', home_url('/'));
 });
