@@ -59,3 +59,48 @@ if (is_admin()) {
     require_once AMNP_DIR . '/includes/class-amnp-admin.php';
     AMNP_Admin::init();
 }
+
+/**
+ * Manual edits in the admin (classic editor, Gutenberg/REST, quick edit) of a
+ * published post also refresh Cloudflare: its URL, its category pages and the
+ * homepage. Until now only the pipeline purged Cloudflare, so e.g. adding the
+ * Chroniques category by hand left the homepage lead stale for hours
+ * (2026-12-23). WP-CLI is skipped: the pipeline purges on its own. Purges are
+ * collected and sent once, at the end of the request.
+ *
+ * @param array<int, array{0:int,1:int}> $queue [blog id, post id] pairs
+ * @return string[]
+ */
+function amnp_manual_edit_purge_urls(array $queue): array
+{
+    $urls = [];
+    foreach ($queue as [$blogId, $postId]) {
+        switch_to_blog($blogId);
+        $urls[] = get_home_url($blogId, '/');
+        $urls[] = get_home_url($blogId, '/feed/');
+        if (get_post_status($postId) === 'publish') {
+            $urls[] = (string) get_permalink($postId);
+        }
+        foreach (wp_get_post_categories($postId) as $termId) {
+            $urls[] = (string) get_category_link($termId);
+        }
+        restore_current_blog();
+    }
+    return array_values(array_unique(array_filter($urls)));
+}
+
+add_action('transition_post_status', function (string $new, string $old, WP_Post $post): void {
+    if ((defined('WP_CLI') && WP_CLI) || (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE)
+        || $post->post_type !== 'post' || ($new !== 'publish' && $old !== 'publish')
+        || !AMNP_Config::bool('CLOUDFLARE_PURGE')) {
+        return;
+    }
+    if (!isset($GLOBALS['amnp_manual_purge_queue'])) {
+        $GLOBALS['amnp_manual_purge_queue'] = [];
+        add_action('shutdown', function (): void {
+            require_once AMNP_DIR . '/includes/class-amnp-cloudflare.php';
+            (new AMNP_Cloudflare())->purgeUrls(amnp_manual_edit_purge_urls($GLOBALS['amnp_manual_purge_queue']));
+        });
+    }
+    $GLOBALS['amnp_manual_purge_queue'][get_current_blog_id() . ':' . $post->ID] = [get_current_blog_id(), $post->ID];
+}, 10, 3);
